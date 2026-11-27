@@ -39,6 +39,11 @@ class ShortInverterRecordTest(unittest.TestCase):
         devs = se.data.parseDeviceData(data)
         self.assertIn("7F104920", devs["inverters"])
 
+    def test_missing_pac_is_average_power_of_the_interval(self):
+        data = deviceData(0x0010, 0x7f104920, shortInverterRecord(eac=250.0, interval=300))
+        inv = se.data.parseDeviceData(data)["inverters"]["7F104920"]
+        self.assertAlmostEqual(inv["Pac"], 3000.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

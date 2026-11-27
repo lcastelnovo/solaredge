@@ -163,6 +163,11 @@ def parseDeviceData(data):
             # but b'\xff\x7f\xff\xff' unpacks as Nan, which is the "correct" value when this byte pattern is seen.
             if invDict[seId]["Pmax"] < -3 * 10**38:
                 invDict[seId]["Pmax"] = float('nan')
+            # Old firmware (CPU 2.x) does not send Pac: use the average power
+            # over the interval, from the energy produced in it (Wh).
+            inv = invDict[seId]
+            if inv["Pac"] != inv["Pac"] and inv["Eac"] == inv["Eac"] and inv["Interval"] > 0:
+                inv["Pac"] = inv["Eac"] * 3600.0 / inv["Interval"]
             logDevice("inverter:     ", seType, seId, devLen, invDict[seId])
         elif seType == 0x0011:  # 3 phase inverter data
             invDict[seId] = parseInv3PhData(seId, inv3PhItems,
