@@ -1,4 +1,18 @@
-![CI](https://github.com/jbuehl/solaredge/actions/workflows/test.yml/badge.svg)
+#### About this fork
+
+This is a modified version of [jbuehl/solaredge](https://github.com/jbuehl/solaredge),
+distributed under the same license (GNU GPL v3, see `LICENSE`). Changes from the original,
+made on 2026-11-27 for an inverter with CPU firmware 2.x connected by ethernet:
+
+- `se/data.py`: parse the 52 byte inverter record sent by CPU 2.x firmware (the missing
+  fields, such as Etot and Pmax, are NaN); before, the message failed to parse, was never
+  acknowledged, and the inverter kept resending it.
+- `se/data.py`: when the inverter does not send Pac, compute it as the average power over the
+  interval, `Eac * 3600 / Interval`.
+- `semonitor.py`: write a performance data message only once when the inverter sends it twice.
+- `test/unit/`: unit tests for these changes (`python3 -m unittest discover -s test/unit`).
+
+Updates from the original repository are merged here only when chosen.
 
 #### ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! !  September 2025 update ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! ! !
 Support for the SolarEdge homegrown encryption has been removed, as has the local DHCP/DNS server.  Ethernet active and passive modes are still supported assuming that the inverter has old firmware that does not do encryption and it is not communicating with the actual SolarEdge server.
