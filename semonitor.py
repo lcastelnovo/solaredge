@@ -2,6 +2,7 @@
 
 # SolarEdge inverter performance monitoring using the SolarEdge protocol
 
+import collections
 import time
 import threading
 import sys
@@ -25,6 +26,8 @@ MASTER_MSG_INTERVAL = 5
 MASTER_MSG_TIMEOUT = 10
 MASTER_ADDR = 0xfffffffe
 SEQ_FILE_NAME = "seseq.txt"
+# number of recent performance data messages remembered to skip repeated ones
+RECENT_DATA_MSGS = 16
 UPDATE_SIZE = 0x80000
 
 # global variables
@@ -74,6 +77,9 @@ def readData(args, mode, state, dataFile, recFile, outFile):
         writeUpdate(updateBuf, args.updatefile)
     return
 
+# recent performance data messages, to skip repeated ones
+recentDataMsgs = collections.deque(maxlen=RECENT_DATA_MSGS)
+
 # process a received message
 def processMsg(msg, args, mode, state, dataFile, recFile, outFile, updateBuf):
     # parse the message
@@ -86,8 +92,15 @@ def processMsg(msg, args, mode, state, dataFile, recFile, outFile, updateBuf):
     else:
         msgData = se.data.parseData(function, data)
         if function == se.commands.PROT_CMD_SERVER_POST_DATA and data:  # performance data
-            # write performance data to output file
-            se.data.writeData(msgData, outFile)
+            # some inverters send each message twice: write the same data only once
+            # (the records carry their own timestamps, and it is still acknowledged)
+            msgKey = (fromAddr, bytes(data))
+            if msgKey in recentDataMsgs:
+                logger.info("Skipping repeated message %d", msgSeq)
+            else:
+                recentDataMsgs.append(msgKey)
+                # write performance data to output file
+                se.data.writeData(msgData, outFile)
         elif updateBuf and function == se.commands.PROT_CMD_UPGRADE_WRITE:  # firmware update data
             updateBuf[msgData["offset"]:msgData["offset"] + msgData["length"]] = msgData["data"]
         if mode.networkDevice or mode.masterMode:  # send reply
