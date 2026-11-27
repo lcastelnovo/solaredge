@@ -204,6 +204,10 @@ def parseEventData(seId, eventItems, devData):
     return devDataDict(seId, eventItems, seEventData)
 
 def parseInvData(seId, invItems, devData):
+    # Old firmware (CPU 2.x) sends only the first 13 fields (52 bytes):
+    # pad the missing ones (Etot, Pmax, Pac, ...) with float NaN.
+    if len(devData) < invInFmtLen:
+        devData = bytes(devData) + b"\x00\x00\xc0\x7f" * ((invInFmtLen - len(devData)) // 4)
     # unpack data and map to items
     seInvData = [
         struct.unpack(invInFmt, devData[:invInFmtLen])[i] for i in invIdx
