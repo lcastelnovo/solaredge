@@ -155,5 +155,82 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(len(states(pub.tick(3001), "solaredge/inverter/7F00682F")), 1)
 
 
+def next_line(gen, tries=5):
+    """The next line from follow(), skipping up to `tries` empty polls."""
+    for _ in range(tries):
+        line = next(gen)
+        if line is not None:
+            return line
+    return None
+
+
+class FollowTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "dati.json")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, text, mode="a"):
+        with open(self.path, mode) as f:
+            f.write(text)
+
+    def test_follow_reads_appended_lines(self):
+        self.write("uno\ndue\n", "w")
+        gen = se2hass.follow(self.path, poll=0)
+        self.assertEqual(next_line(gen), "uno")
+        self.assertEqual(next_line(gen), "due")
+        self.assertIsNone(next(gen))
+        self.write("tre\n")
+        self.assertEqual(next_line(gen), "tre")
+
+    def test_follow_partial_line(self):
+        self.write('{"a": 1', "w")
+        gen = se2hass.follow(self.path, poll=0)
+        self.assertIsNone(next(gen))
+        self.assertIsNone(next(gen))
+        self.write("}\n")
+        self.assertEqual(next_line(gen), '{"a": 1}')
+
+    def test_follow_replaced_file(self):
+        self.write("vecchia\n", "w")
+        gen = se2hass.follow(self.path, poll=0)
+        self.assertEqual(next_line(gen), "vecchia")
+        os.rename(self.path, self.path + ".20261128-120000")
+        self.write("nuova\n", "w")
+        self.assertEqual(next_line(gen), "nuova")
+
+    def test_follow_shrunk_file(self):
+        self.write("una riga lunga\n", "w")
+        gen = se2hass.follow(self.path, poll=0)
+        self.assertEqual(next_line(gen), "una riga lunga")
+        self.write("corta\n", "w")
+        self.assertEqual(next_line(gen), "corta")
+
+    def test_follow_starts_from_tail(self):
+        self.write("".join(json.dumps({"n": i}) + "\n" for i in range(1000)), "w")
+        gen = se2hass.follow(self.path, start_tail=100, poll=0)
+        first = json.loads(next_line(gen))
+        self.assertGreater(first["n"], 990)
+
+    def test_follow_stop(self):
+        self.write("uno\n", "w")
+        gen = se2hass.follow(self.path, poll=0, stop=lambda: True)
+        self.assertEqual(list(gen), [])
+
+
+class InitialStateTest(unittest.TestCase):
+    def test_initial_state_keeps_last_per_topic(self):
+        lines = [json.dumps(record(inverter("2026-11-28", t, eday=e)))
+                 for t, e in [("10:30:48", 1), ("10:35:48", 2), ("10:40:48", 3)]]
+        lines.append("{")
+        out = se2hass.initial_state(lines, se2hass.Publisher(), now=1000)
+        topics = [m.topic for m in out]
+        self.assertEqual(topics, ["homeassistant/device/solaredge_7F00682F/config",
+                                  "solaredge/inverter/7F00682F"])
+        self.assertEqual(json.loads(out[1].payload)["Eday"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

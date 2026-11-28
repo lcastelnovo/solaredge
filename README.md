@@ -10,6 +10,10 @@ made on 2026-11-27 for an inverter with CPU firmware 2.x connected by ethernet:
 - `se/data.py`: when the inverter does not send Pac, compute it as the average power over the
   interval, `Eac * 3600 / Interval`.
 - `semonitor.py`: write a performance data message only once when the inverter sends it twice.
+- `conversion/se2hass.py` (added 2026-11-28): follow the JSON file written by semonitor and
+  publish the inverter and optimizer values to Home Assistant through MQTT, with MQTT discovery
+  (Python 3, `paho-mqtt` 2.x): `MQTT_PASSWORD=... python3 conversion/se2hass.py --file
+  dati.json --host <broker> --user <user>`.
 - `test/unit/`: unit tests for these changes (`python3 -m unittest discover -s test/unit`).
 
 Updates from the original repository are merged here only when chosen.

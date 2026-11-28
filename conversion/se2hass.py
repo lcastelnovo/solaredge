@@ -5,10 +5,14 @@
 # publishes the inverter and optimizer values as retained JSON states, plus a
 # device based discovery configuration for each of them.
 
+import argparse
 import collections
 import json
 import math
+import os
 import sys
+import threading
+import time
 
 Message = collections.namedtuple("Message", "topic payload retain")
 
@@ -162,3 +166,149 @@ class Publisher(object):
             values[self.power_keys[topic]] = 0
             out.append(self._state(topic, values, self.power_keys[topic]))
         return out
+
+
+def follow(path, start_tail=262144, poll=2.0, stop=None):
+    """Yield the complete lines appended to path, like tail -F.
+
+    Starts start_tail bytes before the end (skipping the first, partial
+    line), yields None whenever there is nothing new, and reopens the file
+    from the beginning when it shrinks or is replaced.
+    """
+    f = None
+    inode = None
+    buf = b""
+    first = True
+    while not (stop and stop()):
+        if f is None:
+            try:
+                f = open(path, "rb")
+            except OSError:
+                yield None
+                time.sleep(poll)
+                continue
+            st = os.fstat(f.fileno())
+            inode = st.st_ino
+            buf = b""
+            if first and st.st_size > start_tail:
+                f.seek(st.st_size - start_tail)
+                f.readline()    # partial line
+            first = False
+        chunk = f.read()
+        if chunk:
+            buf += chunk
+            lines = buf.split(b"\n")
+            buf = lines.pop()
+            for line in lines:
+                if line.strip():
+                    yield line.decode("utf-8", "replace")
+            continue
+        try:
+            st = os.stat(path)
+            replaced = st.st_ino != inode or st.st_size < f.tell()
+        except OSError:
+            replaced = False    # being replaced: keep the old one for now
+        if replaced:
+            log("file replaced or truncated, reading it from the beginning")
+            f.close()
+            f = None
+            continue
+        yield None
+        time.sleep(poll)
+    if f is not None:
+        f.close()
+
+
+def initial_state(lines, publisher, now):
+    """The last message of each topic after handling lines."""
+    last = collections.OrderedDict()
+    for line in lines:
+        msg = parse_line(line)
+        if msg is not None:
+            for m in publisher.handle(msg, now):
+                last[m.topic] = m
+    return list(last.values())
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Publish semonitor output to Home Assistant through MQTT")
+    parser.add_argument("--file", required=True, help="JSON file written by semonitor")
+    parser.add_argument("--host", default="localhost", help="MQTT broker (default localhost)")
+    parser.add_argument("--port", type=int, default=1883, help="MQTT port (default 1883)")
+    parser.add_argument("--user", help="MQTT user")
+    parser.add_argument("--password",
+                        help="MQTT password (default: the MQTT_PASSWORD environment variable)")
+    parser.add_argument("--prefix", default=PREFIX, help="state topic prefix (default solaredge)")
+    parser.add_argument("--discovery-prefix", default=DISCOVERY_PREFIX,
+                        help="Home Assistant discovery prefix (default homeassistant)")
+    args = parser.parse_args(argv)
+    password = args.password or os.environ.get("MQTT_PASSWORD")
+
+    import paho.mqtt.client as mqtt
+
+    status = "%s/status" % args.prefix
+    retained = collections.OrderedDict()    # topic -> last Message, for reconnections
+    lock = threading.Lock()
+
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            log("connection to %s:%d refused: %s" % (args.host, args.port, reason_code))
+            return
+        log("connected to %s:%d" % (args.host, args.port))
+        client.publish(status, "online", qos=1, retain=True)
+        with lock:
+            messages = list(retained.values())
+        for m in messages:
+            client.publish(m.topic, m.payload, qos=1, retain=m.retain)
+
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        log("disconnected: %s" % reason_code)
+
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="se2hass")
+    if args.user:
+        client.username_pw_set(args.user, password)
+    client.will_set(status, "offline", qos=1, retain=True)
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.reconnect_delay_set(1, 60)
+
+    def publish(messages):
+        with lock:
+            for m in messages:
+                retained[m.topic] = m
+        if client.is_connected():
+            for m in messages:
+                client.publish(m.topic, m.payload, qos=1, retain=m.retain)
+
+    publisher = Publisher(prefix=args.prefix, discovery_prefix=args.discovery_prefix)
+    lines = follow(args.file)
+    tail = []
+    for line in lines:
+        if line is None:
+            break
+        tail.append(line)
+    publish(initial_state(tail, publisher, time.time()))
+    log("initial state from %d lines: %d devices" % (len(tail), len(publisher.discovered)))
+
+    client.connect_async(args.host, args.port)
+    client.loop_start()
+    try:
+        for line in lines:
+            if line is None:
+                publish(publisher.tick(time.time()))
+                continue
+            msg = parse_line(line)
+            if msg is not None:
+                publish(publisher.handle(msg, time.time()))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        client.publish(status, "offline", qos=1, retain=True).wait_for_publish(5)
+        client.disconnect()
+        client.loop_stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
