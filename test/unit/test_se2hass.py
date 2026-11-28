@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zoneinfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "conversion"))
 import se2hass  # noqa: E402
@@ -106,6 +107,11 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(c["module_voltage"]["name"], "Tensione pannello")
 
 
+    def test_optimizer_discovery_without_inverter(self):
+        p = json.loads(se2hass.optimizer_discovery(OPT, "").payload)
+        self.assertNotIn("via_device", p["dev"])
+
+
 class PublisherTest(unittest.TestCase):
     def test_first_message_publishes_discovery_then_state(self):
         pub = se2hass.Publisher()
@@ -161,6 +167,26 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(pub.tick(2999), [])
         self.assertEqual(len(states(pub.tick(3001), "solaredge/inverter/7F00682F")), 1)
 
+    def test_malformed_records_skipped(self):
+        pub = se2hass.Publisher()
+        bad = {"events": {}, "inverters": {INV: "stringa", "X": None},
+               "optimizers": {OPT: [1, 2], "FFDE0": {"Date": "2026-11-28", "Time": "10:40:30",
+                                                     "Vmod": "nove", "Imod": 3.1}}}
+        out = pub.handle(bad, now=1000)
+        opt = states(out, "solaredge/optimizer/FFDE0")
+        self.assertEqual(len(opt), 1)
+        self.assertNotIn("Pmod", opt[0])
+        self.assertEqual(states(out, "solaredge/inverter/7F00682F"), [])
+
+    def test_process_line_survives_errors(self):
+        pub = se2hass.Publisher()
+
+        def boom(msg, now):
+            raise KeyError("Date")
+        pub.handle = boom
+        self.assertEqual(se2hass.process_line(pub, json.dumps(record(inverter("2026-11-28", "10:40:48"))), 1000), [])
+        self.assertEqual(se2hass.process_line(pub, "{", 1000), [])
+
 
 def next_line(gen, tries=5):
     """The next line from follow(), skipping up to `tries` empty polls."""
@@ -215,6 +241,13 @@ class FollowTest(unittest.TestCase):
         self.write("corta\n", "w")
         self.assertEqual(next_line(gen), "corta")
 
+    def test_follow_shrunk_and_regrown_file(self):
+        self.write("prima riga del file vecchio\n", "w")
+        gen = se2hass.follow(self.path, poll=0)
+        self.assertEqual(next_line(gen), "prima riga del file vecchio")
+        self.write("nuova prima\nnuova seconda riga, più lunga di prima\n", "w")
+        self.assertEqual(next_line(gen), "nuova prima")
+
     def test_follow_starts_from_tail(self):
         self.write("".join(json.dumps({"n": i}) + "\n" for i in range(1000)), "w")
         gen = se2hass.follow(self.path, start_tail=100, poll=0)
@@ -237,6 +270,89 @@ class InitialStateTest(unittest.TestCase):
         self.assertEqual(topics, ["homeassistant/device/solaredge_7F00682F/config",
                                   "solaredge/inverter/7F00682F"])
         self.assertEqual(json.loads(out[1].payload)["Eday"], 3)
+
+    def test_initial_state_zeroes_old_power(self):
+        tz = zoneinfo.ZoneInfo("Europe/Rome")
+        rec = record(inverter("2026-11-28", "16:52:51", pac=500.0), optimizer("2026-11-28", "16:52:30"))
+        when = se2hass.Publisher(tz=tz).record_time(rec["inverters"][INV])
+        self.assertEqual(when, 1795881171)  # 2026-11-28 15:52:51 UTC
+        out = se2hass.initial_state([json.dumps(rec)], se2hass.Publisher(tz=tz), now=when + 3600)
+        self.assertEqual([json.loads(m.payload)["Pac"] for m in out
+                          if m.topic == "solaredge/inverter/7F00682F"], [0])
+        self.assertEqual(states(out, "solaredge/optimizer/FFEE8")[0]["Pmod"], 0)
+        self.assertEqual(len(out), 4)
+
+    def test_initial_state_recent_power_kept_until_night_after(self):
+        tz = zoneinfo.ZoneInfo("Europe/Rome")
+        rec = record(inverter("2026-11-28", "12:00:00", pac=500.0))
+        pub = se2hass.Publisher(tz=tz)
+        when = pub.record_time(rec["inverters"][INV])
+        out = se2hass.initial_state([json.dumps(rec)], pub, now=when + 60)
+        self.assertEqual(states(out, "solaredge/inverter/7F00682F")[0]["Pac"], 500.0)
+        self.assertEqual(pub.tick(when + 899), [])
+        self.assertEqual(states(pub.tick(when + 901), "solaredge/inverter/7F00682F")[0]["Pac"], 0)
+
+
+class FakeInfo(object):
+    def __init__(self, error=None):
+        self.error = error
+
+    def wait_for_publish(self, timeout=None):
+        if self.error:
+            raise self.error
+
+
+class FakeClient(object):
+    def __init__(self, connected=False, error=None):
+        self.connected = connected
+        self.error = error
+        self.sent = []
+        self.link = None
+
+    def is_connected(self):
+        return self.connected
+
+    def publish(self, topic, payload, qos=0, retain=False):
+        if self.link is not None:
+            assert self.link.lock.locked(), "publish outside the lock"
+        self.sent.append((topic, payload, qos, retain))
+        return FakeInfo(self.error)
+
+
+class FakeReason(object):
+    is_failure = False
+
+
+class LinkTest(unittest.TestCase):
+    def make(self, **kw):
+        client = FakeClient(**kw)
+        link = se2hass.Link(client, "solaredge/status")
+        client.link = link
+        return client, link
+
+    def test_publish_when_connected_qos0(self):
+        client, link = self.make(connected=True)
+        link.publish([se2hass.Message("solaredge/inverter/X", "1", True)])
+        self.assertEqual(client.sent, [("solaredge/inverter/X", "1", 0, True)])
+
+    def test_reconnect_republishes_only_latest(self):
+        client, link = self.make(connected=False)
+        link.publish([se2hass.Message("t", "vecchio", True)])
+        link.publish([se2hass.Message("t", "nuovo", True)])
+        self.assertEqual(client.sent, [])
+        client.connected = True
+        link.on_connect(client, None, None, FakeReason(), None)
+        self.assertEqual(client.sent, [("solaredge/status", "online", 1, True), ("t", "nuovo", 0, True)])
+
+    def test_close_without_broker(self):
+        client, link = self.make(connected=False)
+        link.close()
+        self.assertEqual(client.sent, [])
+
+    def test_close_when_publish_fails(self):
+        client, link = self.make(connected=True, error=RuntimeError("not connected"))
+        link.close()
+        self.assertEqual(client.sent, [("solaredge/status", "offline", 1, True)])
 
 
 if __name__ == "__main__":
