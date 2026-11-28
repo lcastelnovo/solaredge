@@ -1,0 +1,159 @@
+# Tests for conversion/se2hass.py (semonitor output to Home Assistant via MQTT).
+# Run from the repository root: python3 -m unittest discover -s test/unit
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "conversion"))
+import se2hass  # noqa: E402
+
+INV = "7F00682F"
+OPT = "FFEE8"
+
+REAL_LINE = (
+    '{"events": {}, "inverters": {"7F00682F": {"Date": "2026-11-28", "Eac": 112.57373046875, '
+    '"Eday": 1404.4490966796875, "Etot": NaN, "Freq": 50.0, "ID": "7F00682F", "Iac": 5.5, '
+    '"Interval": 300, "Pac": 1350.884765625, "Pmax": NaN, "Temp": 16.4, "Time": "10:40:48", '
+    '"Uptime": 315, "Vac": 233.8, "Vdc": 331.6}}, "optimizers": {}}')
+
+
+def inverter(date, time, eday=1000.0, pac=500.0):
+    return {"Date": date, "Time": time, "ID": INV, "Eday": eday, "Pac": pac, "Vac": 233.0,
+            "Iac": 2.0, "Freq": 50.0, "Vdc": 330.0, "Temp": 20.0, "Etot": float("nan")}
+
+
+def optimizer(date, time, vmod=30.0, imod=2.0, eday=50.0):
+    return {"Date": date, "Time": time, "ID": OPT, "Inverter": INV, "Vmod": vmod, "Imod": imod,
+            "Vopt": 31.0, "Temp": 18.0, "Eday": eday}
+
+
+def record(inv=None, opt=None):
+    return {"events": {}, "inverters": {INV: inv} if inv else {},
+            "optimizers": {OPT: opt} if opt else {}}
+
+
+def states(messages, topic):
+    return [json.loads(m.payload) for m in messages if m.topic == topic]
+
+
+class ParseTest(unittest.TestCase):
+    def test_parse_line_nan(self):
+        msg = se2hass.parse_line(REAL_LINE)
+        self.assertIsInstance(msg, dict)
+        values = se2hass.clean(msg["inverters"][INV])
+        self.assertNotIn("Etot", values)
+        self.assertNotIn("Pmax", values)
+        self.assertEqual(values["Pac"], 1350.884765625)
+
+    def test_parse_line_bad(self):
+        for line in ["{", "[]", '{"events": {}}']:
+            self.assertIsNone(se2hass.parse_line(line), line)
+
+
+class DiscoveryTest(unittest.TestCase):
+    def check_component(self, cmps, key, dev_id, field, unit, dev_cla=None, stat_cla="measurement"):
+        c = cmps[key]
+        self.assertEqual(c["p"], "sensor")
+        self.assertEqual(c["unit_of_meas"], unit)
+        self.assertEqual(c["stat_cla"], stat_cla)
+        self.assertEqual(c["val_tpl"], "{{ value_json.%s }}" % field)
+        self.assertEqual(c["uniq_id"], "solaredge_%s_%s" % (dev_id, key))
+        self.assertEqual(c["def_ent_id"], "sensor.solaredge_%s_%s" % (dev_id.lower(), key))
+        if dev_cla:
+            self.assertEqual(c["dev_cla"], dev_cla)
+
+    def test_inverter_discovery(self):
+        m = se2hass.inverter_discovery(INV)
+        self.assertEqual(m.topic, "homeassistant/device/solaredge_7F00682F/config")
+        self.assertTrue(m.retain)
+        p = json.loads(m.payload)
+        self.assertEqual(p["dev"]["ids"], ["solaredge_7F00682F"])
+        self.assertEqual(p["dev"]["mf"], "SolarEdge")
+        self.assertEqual(p["dev"]["name"], "Inverter SolarEdge 7F00682F")
+        self.assertEqual(p["o"]["name"], "se2hass")
+        self.assertEqual(p["stat_t"], "solaredge/inverter/7F00682F")
+        self.assertEqual(p["avty_t"], "solaredge/status")
+        c = p["cmps"]
+        self.check_component(c, "power", INV, "Pac", "W", "power")
+        self.check_component(c, "energy_today", INV, "Eday", "Wh", "energy", "total_increasing")
+        self.check_component(c, "ac_voltage", INV, "Vac", "V", "voltage")
+        self.check_component(c, "ac_current", INV, "Iac", "A", "current")
+        self.check_component(c, "frequency", INV, "Freq", "Hz", "frequency")
+        self.check_component(c, "dc_voltage", INV, "Vdc", "V", "voltage")
+        self.check_component(c, "temperature", INV, "Temp", "°C", "temperature")
+        self.assertEqual(c["power"]["name"], "Potenza")
+        self.assertEqual(c["energy_today"]["name"], "Energia oggi")
+
+    def test_optimizer_discovery(self):
+        m = se2hass.optimizer_discovery(OPT, INV)
+        self.assertEqual(m.topic, "homeassistant/device/solaredge_FFEE8/config")
+        self.assertTrue(m.retain)
+        p = json.loads(m.payload)
+        self.assertEqual(p["dev"]["ids"], ["solaredge_FFEE8"])
+        self.assertEqual(p["dev"]["via_device"], "solaredge_7F00682F")
+        self.assertEqual(p["dev"]["name"], "Ottimizzatore FFEE8")
+        self.assertEqual(p["stat_t"], "solaredge/optimizer/FFEE8")
+        c = p["cmps"]
+        self.check_component(c, "power", OPT, "Pmod", "W", "power")
+        self.check_component(c, "energy_today", OPT, "Eday", "Wh", "energy", "total_increasing")
+        self.check_component(c, "module_voltage", OPT, "Vmod", "V", "voltage")
+        self.check_component(c, "module_current", OPT, "Imod", "A", "current")
+        self.check_component(c, "output_voltage", OPT, "Vopt", "V", "voltage")
+        self.check_component(c, "temperature", OPT, "Temp", "°C", "temperature")
+        self.assertEqual(c["module_voltage"]["name"], "Tensione pannello")
+
+
+class PublisherTest(unittest.TestCase):
+    def test_first_message_publishes_discovery_then_state(self):
+        pub = se2hass.Publisher()
+        out = pub.handle(record(inverter("2026-11-28", "10:40:48"),
+                                optimizer("2026-11-28", "10:40:30")), now=1000)
+        topics = [m.topic for m in out]
+        self.assertEqual(topics[:2], ["homeassistant/device/solaredge_7F00682F/config",
+                                      "homeassistant/device/solaredge_FFEE8/config"])
+        self.assertEqual(sorted(topics[2:]), ["solaredge/inverter/7F00682F",
+                                              "solaredge/optimizer/FFEE8"])
+        self.assertTrue(all(m.retain for m in out))
+        inv = states(out, "solaredge/inverter/7F00682F")[0]
+        self.assertNotIn("Etot", inv)
+        self.assertEqual(states(out, "solaredge/optimizer/FFEE8")[0]["Pmod"], 60.0)
+        out = pub.handle(record(inverter("2026-11-28", "10:45:48")), now=1300)
+        self.assertEqual([m.topic for m in out], ["solaredge/inverter/7F00682F"])
+
+    def test_out_of_order_dropped(self):
+        pub = se2hass.Publisher()
+        pub.handle(record(inverter("2026-11-28", "10:40:48")), now=1000)
+        out = pub.handle(record(inverter("2026-11-28", "10:35:48")), now=1010)
+        self.assertEqual(out, [])
+        out = pub.handle(record(inverter("2026-11-28", "10:40:48")), now=1020)
+        self.assertEqual(out, [])
+
+    def test_new_day_accepted(self):
+        pub = se2hass.Publisher()
+        pub.handle(record(inverter("2026-11-27", "16:47:14", eday=2287)), now=1000)
+        out = pub.handle(record(inverter("2026-11-28", "07:35:48", eday=0.5)), now=2000)
+        self.assertEqual(states(out, "solaredge/inverter/7F00682F")[0]["Eday"], 0.5)
+
+    def test_tick_zeroes_power_once(self):
+        pub = se2hass.Publisher(night_after=900)
+        pub.handle(record(inverter("2026-11-28", "16:40:47", eday=10647, pac=2.1),
+                          optimizer("2026-11-28", "16:40:30")), now=1000)
+        self.assertEqual(pub.tick(1899), [])
+        out = pub.tick(1901)
+        inv = states(out, "solaredge/inverter/7F00682F")
+        self.assertEqual(len(inv), 1)
+        self.assertEqual(inv[0]["Pac"], 0)
+        self.assertEqual(inv[0]["Eday"], 10647)
+        self.assertEqual(states(out, "solaredge/optimizer/FFEE8")[0]["Pmod"], 0)
+        self.assertEqual(states(out, "solaredge/optimizer/FFEE8")[0]["Eday"], 50.0)
+        self.assertEqual(pub.tick(2000), [])
+        pub.handle(record(inverter("2026-11-28", "16:47:51", eday=0.0, pac=0.5)), now=2100)
+        self.assertEqual(pub.tick(2999), [])
+        self.assertEqual(len(states(pub.tick(3001), "solaredge/inverter/7F00682F")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
