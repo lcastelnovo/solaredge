@@ -10,6 +10,7 @@ import collections
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -34,6 +35,9 @@ OPTIMIZER_SENSORS = [
     ("output_voltage", "Vopt", "Tensione uscita", "voltage", "V", "measurement"),
     ("temperature", "Temp", "Temperatura", "temperature", "°C", "measurement"),
 ]
+
+DATE = re.compile(r"\d{4}-\d\d-\d\d$")
+TIME = re.compile(r"\d\d:\d\d:\d\d$")
 
 PREFIX = "solaredge"
 DISCOVERY_PREFIX = "homeassistant"
@@ -125,6 +129,9 @@ class Publisher(object):
 
     def _newer(self, dev_id, values):
         stamp = (str(values.get("Date", "")), str(values.get("Time", "")))
+        if not (DATE.match(stamp[0]) and TIME.match(stamp[1])):
+            log("skipping record of %s with timestamp %s %s" % ((dev_id,) + stamp))
+            return False
         if dev_id in self.last and stamp <= self.last[dev_id]:
             return False
         self.last[dev_id] = stamp

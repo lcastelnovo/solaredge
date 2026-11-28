@@ -131,6 +131,13 @@ class PublisherTest(unittest.TestCase):
         out = pub.handle(record(inverter("2026-11-28", "10:40:48")), now=1020)
         self.assertEqual(out, [])
 
+    def test_invalid_timestamp_skipped(self):
+        pub = se2hass.Publisher()
+        pub.handle(record(inverter("2026-11-28", "10:40:48")), now=1000)
+        self.assertEqual(pub.handle(record(inverter("invalid", "invalid")), now=1010), [])
+        out = pub.handle(record(inverter("2026-11-28", "10:45:48", eday=1100)), now=1300)
+        self.assertEqual(states(out, "solaredge/inverter/7F00682F")[0]["Eday"], 1100)
+
     def test_new_day_accepted(self):
         pub = se2hass.Publisher()
         pub.handle(record(inverter("2026-11-27", "16:47:14", eday=2287)), now=1000)
